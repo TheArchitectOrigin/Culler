@@ -241,7 +241,9 @@ func runAttachmentCanary(home string) (out verbs.AttachmentCanaryReceipt, retErr
 	); err != nil {
 		return out, err
 	}
-	inboundEvidence, err := inspectHostAttachmentCanary(inboundPath, inboundPayload)
+	inboundEvidence, err := inspectHostAttachmentCanary(
+		inboundPath, inboundPayload, hostSealedAttachmentCanaryMode,
+	)
 	if err != nil {
 		return out, err
 	}
@@ -280,7 +282,9 @@ func runAttachmentCanary(home string) (out verbs.AttachmentCanaryReceipt, retErr
 		return out, verbs.Domainf("attachment canary publisher returned a mismatched receipt")
 	}
 	outboundPath := filepath.Join(tree.Outbound, filepath.FromSlash(outboundRelative))
-	outboundEvidence, err := inspectHostAttachmentCanary(outboundPath, outboundPayload)
+	outboundEvidence, err := inspectHostAttachmentCanary(
+		outboundPath, outboundPayload, containerSealedAttachmentCanaryMode,
+	)
 	if err != nil {
 		return out, err
 	}
@@ -305,11 +309,15 @@ func runAttachmentCanary(home string) (out verbs.AttachmentCanaryReceipt, retErr
 	if err := inspectPrivateAttachmentCanaryGate(containerID); err != nil {
 		return out, fmt.Errorf("reinspect attachment canary private gate after restart: %w", err)
 	}
-	restartedInbound, err := inspectHostAttachmentCanary(inboundPath, inboundPayload)
+	restartedInbound, err := inspectHostAttachmentCanary(
+		inboundPath, inboundPayload, hostSealedAttachmentCanaryMode,
+	)
 	if err != nil {
 		return out, fmt.Errorf("reinspect inbound attachment after restart: %w", err)
 	}
-	restartedOutbound, err := inspectHostAttachmentCanary(outboundPath, outboundPayload)
+	restartedOutbound, err := inspectHostAttachmentCanary(
+		outboundPath, outboundPayload, containerSealedAttachmentCanaryMode,
+	)
 	if err != nil {
 		return out, fmt.Errorf("reopen outbound attachment after restart: %w", err)
 	}
@@ -709,16 +717,29 @@ process.stdout.write(JSON.stringify(result) + "\n");
 	return denials, nil
 }
 
+// The host sealed the inbound object on its own filesystem, so the mode is exact.
+func hostSealedAttachmentCanaryMode(mode uint32) bool {
+	return mode == 0o444
+}
+
+// The container sealed the outbound object through Docker file sharing, which
+// selects the host mode: it can keep the owner write bit and hold the container
+// mode in an extended attribute. The host refuses only a group or other write bit.
+func containerSealedAttachmentCanaryMode(mode uint32) bool {
+	return mode&0o022 == 0
+}
+
 func inspectHostAttachmentCanary(
 	path string,
 	expected []byte,
+	sealed func(mode uint32) bool,
 ) (attachmentCanaryHostEvidence, error) {
 	var evidence attachmentCanaryHostEvidence
 	var stat unix.Stat_t
 	if err := unix.Lstat(path, &stat); err != nil {
 		return evidence, fmt.Errorf("inspect host attachment canary object: %w", err)
 	}
-	if stat.Mode&unix.S_IFMT != unix.S_IFREG || stat.Mode&0o777 != 0o444 ||
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG || !sealed(uint32(stat.Mode)&0o777) ||
 		stat.Size != int64(len(expected)) {
 		return evidence, verbs.Domainf(
 			"host attachment canary object has the wrong type, mode, or size",
