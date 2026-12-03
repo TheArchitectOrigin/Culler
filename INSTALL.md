@@ -151,7 +151,9 @@ An incompatible database blocks activation.
 The installer never authorizes a database reset.
 A healthy deployment of the available release requires no service restart.
 
-After an interruption, run `culler update` to retry the exact candidate.
+A failure before commit restores the previous release with the saved data from before the update, then reports the cause.
+If that restore fails, work stays stopped.
+After an interruption or a failed restore, run `culler update` to retry the exact candidate.
 Use `culler update --restore` to restore the previous software and checkpoint before commit.
 An incomplete update keeps ordinary work stopped.
 The updater verifies the candidate before it records a commit and permits work.
