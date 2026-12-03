@@ -3,10 +3,65 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"mc/verbs"
 )
+
+// Docker file sharing can keep the owner write bit on the host for an object
+// that the container sealed to mode 0444. The canary gates setup, so an exact
+// host mode for that object refused the whole installation.
+func TestInspectHostAttachmentCanarySealedModes(t *testing.T) {
+	payload := []byte("attachment canary object\n")
+	object := func(t *testing.T, body []byte, mode os.FileMode) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "object")
+		if err := os.WriteFile(path, body, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tc := range []struct {
+		name   string
+		mode   os.FileMode
+		sealed func(uint32) bool
+		accept bool
+	}{
+		{"host seal", 0o444, hostSealedAttachmentCanaryMode, true},
+		{"host seal with owner write", 0o644, hostSealedAttachmentCanaryMode, false},
+		{"container seal", 0o444, containerSealedAttachmentCanaryMode, true},
+		{"container seal with owner write", 0o644, containerSealedAttachmentCanaryMode, true},
+		{"container seal with group write", 0o464, containerSealedAttachmentCanaryMode, false},
+		{"container seal with other write", 0o446, containerSealedAttachmentCanaryMode, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := inspectHostAttachmentCanary(object(t, payload, tc.mode), payload, tc.sealed)
+			if (err == nil) != tc.accept {
+				t.Fatalf("mode %04o: accepted = %v, want %v (%v)", tc.mode, err == nil, tc.accept, err)
+			}
+		})
+	}
+	t.Run("the container seal keeps the size and byte checks", func(t *testing.T) {
+		changed := append([]byte(nil), payload...)
+		changed[0] ^= 1
+		for name, body := range map[string][]byte{
+			"wrong size":  payload[1:],
+			"wrong bytes": changed,
+		} {
+			path := object(t, body, 0o644)
+			if _, err := inspectHostAttachmentCanary(
+				path, payload, containerSealedAttachmentCanaryMode,
+			); err == nil {
+				t.Fatalf("%s was accepted", name)
+			}
+		}
+	})
+}
 
 func TestValidateAttachmentCanaryGateReportRefusesWidening(t *testing.T) {
 	green := attachmentCanaryGateReport{
