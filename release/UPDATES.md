@@ -41,6 +41,7 @@ Native migrations also require code that protects and verifies their affected st
 ## Update and recovery
 
 The operator starts an update with `culler update`.
+A failed update restores the last verified release, so the update does not start while the services or the command run another release.
 The warning describes interruption and any affected saved profiles before confirmation.
 The updater then stops services and containers immediately.
 It forces termination after ten seconds and verifies exit within thirty seconds.
@@ -57,6 +58,8 @@ The update follows these phases:
 7. Synchronize files, record the commit, and release maintenance to permit work.
 8. Remove obsolete software and temporary checkpoints.
 
+A failure before commit restores the previous release and any checkpoint, then reports the cause.
+An interrupted update and a failed restore keep work stopped.
 `culler update` retries an incomplete update with its exact candidate.
 `culler update --restore` restores the checkpoint before commit.
 The saved installer provides the same recovery path when the command is unavailable.

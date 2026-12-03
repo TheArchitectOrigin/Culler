@@ -63,6 +63,9 @@ func (p *publishedSetup) retainCandidate() error {
 	if filepath.Dir(installation.Path) != os.Getenv("MC_BIN_DIR") || !installation.Verified {
 		return errors.New("A public update keeps the existing command directory. Use its saved installer without a different --bin-dir.")
 	}
+	if err := checkRestorableRelease(p.home, previous, installation); err != nil {
+		return err
+	}
 	names, err := deployment.RuntimeNames(p.home)
 	if err != nil {
 		return err
@@ -81,6 +84,24 @@ func (p *publishedSetup) retainCandidate() error {
 	}
 	p.stagedUpdate = j
 	return nil
+}
+
+// A failed update restores the previous release, so the services and the command must run that release.
+// Without a service configuration no service runs, and the update is the installer's repair.
+func checkRestorableRelease(home string, previous distribution.Record, command deployment.CLIInstallation) error {
+	label := terminalReleaseLabel(previous.Label())
+	runtime, err := readCullerRuntime(home)
+	if err != nil {
+		return nil
+	}
+	if runtime.Release == previous.Commit && runtime.Image == previous.Image && command.Release == previous.Commit {
+		return nil
+	}
+	difference := "The services or the command differ from the last verified release " + label
+	if runtime.Release != previous.Commit {
+		difference = "The service release " + shortPublishedID(runtime.Release) + " differs from the last verified release " + label
+	}
+	return errors.New("The update did not start, and Culler is unchanged. " + difference + ", and a failed update can restore only that release. Update a source build with redeploy.sh.")
 }
 
 func (p *publishedSetup) beginUpdate() error {
@@ -594,15 +615,23 @@ func (p *publishedSetup) runUpdate(raw []string, a verbs.OnboardArgs, in io.Read
 			return writeVerbError(out, diagnostic, err)
 		}
 	}
+	if err := p.applyUpdate(ctx, in, diagnostic); err != nil {
+		return p.restoreFailedUpdate(err, out, diagnostic)
+	}
+	fmt.Fprintln(out, "The update is complete. Your service stop choices remain in effect.")
+	return 0
+}
+
+func (p *publishedSetup) applyUpdate(ctx context.Context, in io.Reader, diagnostic io.Writer) error {
 	if err := p.beforeUpdate(ctx, func(line string) { fmt.Fprintln(diagnostic, line) }); err != nil {
-		return writeVerbError(out, diagnostic, err)
+		return err
 	}
 	program, err := installSetupExecutable()
 	if err != nil {
-		return writeVerbError(out, diagnostic, p.updateFailure(err))
+		return p.updateFailure(err)
 	}
 	if err := p.installAgentsView(); err != nil {
-		return writeVerbError(out, diagnostic, p.updateFailure(err))
+		return p.updateFailure(err)
 	}
 	args := verbs.OnboardArgs{ReleaseSource: filepath.Join(p.root, "runner"), HostReleaseSource: filepath.Join(p.root, "host"), ActivateSupervision: true}
 	runSection := func(sectionArgs []string) error {
@@ -612,16 +641,41 @@ func (p *publishedSetup) runUpdate(raw []string, a verbs.OnboardArgs, in io.Read
 		return command.Run()
 	}
 	if err := p.applyUpdateSections(args, runSection); err != nil {
-		return writeVerbError(out, diagnostic, p.updateFailure(err))
+		return p.updateFailure(err)
 	}
 	if _, err := setupFinalReadiness(p.home, args); err != nil {
-		return writeVerbError(out, diagnostic, p.updateFailure(err))
+		return p.updateFailure(err)
 	}
-	if err := p.complete(); err != nil {
-		return writeVerbError(out, diagnostic, err)
+	return p.complete()
+}
+
+// restoreFailedUpdate returns Culler to the previous release after a failure before commit.
+// An interrupted update stays stopped, because the operator asked it to stop.
+func (p *publishedSetup) restoreFailedUpdate(cause error, out, diagnostic io.Writer) int {
+	if p.update == nil || p.update.Previous == nil || p.update.Committed() {
+		return writeVerbError(out, diagnostic, cause)
 	}
-	fmt.Fprintln(out, "The update is complete. Your service stop choices remain in effect.")
-	return 0
+	interrupted := errors.New("The update remains stopped. Run culler update to retry or restore it.")
+	if p.operationContext().Err() != nil {
+		return writeVerbError(out, diagnostic, interrupted)
+	}
+	previous := terminalReleaseLabel(p.update.Previous.Label())
+	fmt.Fprintln(diagnostic, "Restore the previous release")
+	ctx, cancel := context.WithTimeout(p.operationContext(), 30*time.Minute)
+	defer cancel()
+	err := p.restoreUpdate(ctx)
+	switch {
+	case err == nil:
+		return writeVerbError(out, diagnostic, fmt.Errorf("The update failed, so Culler restored %s with the saved data from before the update. Run culler update to try again. Cause: %w", previous, cause))
+	case p.update.Phase == "restored":
+		return writeVerbError(out, diagnostic, fmt.Errorf("The update failed, so Culler restored %s with the saved data from before the update. Run culler update to finish the cleanup. Update failure: %s Cleanup failure: %w", previous, setupSafeDiagnostic(cause.Error()), p.updateFailure(err)))
+	case p.operationContext().Err() != nil:
+		_ = p.updateFailure(err)
+		return writeVerbError(out, diagnostic, interrupted)
+	case ctx.Err() != nil:
+		err = errors.New("The restore did not finish within 30 minutes.")
+	}
+	return writeVerbError(out, diagnostic, fmt.Errorf("The update failed, and the restore failed too. Work remains stopped. Run culler update to retry the update or restore the previous release. Update failure: %s Restore failure: %w", setupSafeDiagnostic(cause.Error()), p.updateFailure(err)))
 }
 
 func (p *publishedSetup) applyUpdateSections(args verbs.OnboardArgs, runSection func([]string) error) error {

@@ -297,6 +297,176 @@ func TestUpdateCleanupFailureKeepsCommitAndRetries(t *testing.T) {
 	}
 }
 
+func writeUpdateServiceRelease(t *testing.T, home, release, image string) {
+	t.Helper()
+	runtime := map[string]string{"releaseBuildId": release, "image": image, "mcHome": home, "mcPath": "/opt/culler/mc", "dockerPath": "/usr/local/bin/docker"}
+	if err := writePublishedState(filepath.Join(home, "supervision", "resident.json"), runtime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateRequiresTheServicesOfTheLastVerifiedRelease(t *testing.T) {
+	p := updateTransactionFixture(t, "stop")
+	previous := *p.update.Previous
+	writeUpdateServiceRelease(t, p.home, previous.Commit, previous.Image)
+	if err := checkRestorableRelease(p.home, previous, deployment.CLIInstallation{Release: previous.Commit}); err != nil {
+		t.Fatal(err)
+	}
+	source := strings.Repeat("c", 40)
+	for _, tc := range []struct{ name, release, image, command, want string }{
+		{"source build", source, "mc-prod", source, "The service release cccccccccccc differs"},
+		{"service image", previous.Commit, "mc-prod", previous.Commit, "The services or the command differ"},
+		{"command", previous.Commit, previous.Image, source, "The services or the command differ"},
+	} {
+		writeUpdateServiceRelease(t, p.home, tc.release, tc.image)
+		err := checkRestorableRelease(p.home, previous, deployment.CLIInstallation{Release: tc.command})
+		if err == nil || !strings.HasPrefix(err.Error(), "The update did not start") || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+	}
+	if err := os.Remove(filepath.Join(p.home, "supervision", "resident.json")); err != nil {
+		t.Fatal(err)
+	}
+	// The installer repairs a deployment without services through this update.
+	if err := checkRestorableRelease(p.home, previous, deployment.CLIInstallation{Release: source}); err != nil {
+		t.Fatalf("absent service configuration: %v", err)
+	}
+}
+
+func failedUpdateFixture(t *testing.T, phase string) (*publishedSetup, *[]string) {
+	t.Helper()
+	original := publishedUpdateStopControl
+	t.Cleanup(func() { publishedUpdateStopControl = original })
+	publishedUpdateStopControl = func(string, func(context.Context, ...string) ([]byte, error)) deployment.UpdateStopControl {
+		return deployment.UpdateStopControl{Now: time.Now, Processes: func(context.Context) ([]deployment.UpdateProcess, error) { return nil, nil },
+			Services: func(context.Context, bool) error { return nil },
+			Wait:     func(_ context.Context, d time.Duration) error { time.Sleep(d); return nil },
+			Docker:   func(context.Context, ...string) ([]byte, error) { return nil, nil }}
+	}
+	p := updateTransactionFixture(t, phase)
+	p.update.PriorServices = map[string]bool{}
+	if err := os.MkdirAll(p.update.CandidateRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	writeUpdateServiceRelease(t, p.home, p.update.Previous.Commit, p.update.Previous.Image)
+	steps := &[]string{}
+	p.docker = func(context.Context, ...string) ([]byte, error) {
+		*steps = append(*steps, "stop")
+		return []byte(`{"runs":0,"executions":0,"sessions":0,"environments":0}`), nil
+	}
+	p.helper = func(string, string) error {
+		*steps = append(*steps, "helper")
+		return nil
+	}
+	p.restore = func(string, map[string]bool) error {
+		*steps = append(*steps, "services")
+		return nil
+	}
+	return p, steps
+}
+
+func TestFailedUpdateRestoresThePreviousRelease(t *testing.T) {
+	p, steps := failedUpdateFixture(t, "checkpoint")
+	var out, diagnostic bytes.Buffer
+	code := p.restoreFailedUpdate(errors.New("A host checkpoint copy failed its checksum."), &out, &diagnostic)
+	message := diagnostic.String()
+	if code == 0 || !strings.Contains(message, "so Culler restored "+p.update.Previous.Version) || !strings.Contains(message, "Run culler update to try again") || !strings.Contains(message, "checkpoint copy failed its checksum") {
+		t.Fatalf("%d %s", code, message)
+	}
+	if got := strings.Join(*steps, "|"); got != "stop|helper|services" {
+		t.Fatalf("steps %q", got)
+	}
+	j, err := deployment.LoadUpdateJournal(p.home)
+	if err != nil || j.Phase != "restored" || j.BlocksWork() {
+		t.Fatalf("%+v %v", j, err)
+	}
+	if _, err := os.Stat(filepath.Join(p.home, "state", "install-maintenance.json")); !os.IsNotExist(err) {
+		t.Fatal("the restored release stayed in maintenance")
+	}
+}
+
+func TestFailedUpdateRestoreFailureKeepsWorkStopped(t *testing.T) {
+	p, _ := failedUpdateFixture(t, "replace")
+	p.restore = func(string, map[string]bool) error { return errors.New("launchd refused the services") }
+	var out, diagnostic bytes.Buffer
+	code := p.restoreFailedUpdate(errors.New("The update could not complete container."), &out, &diagnostic)
+	message := diagnostic.String()
+	for _, want := range []string{"the restore failed too", "Work remains stopped", "retry the update or restore the previous release", "could not complete container", "launchd refused the services"} {
+		if code == 0 || !strings.Contains(message, want) {
+			t.Fatalf("missing %q: %d %s", want, code, message)
+		}
+	}
+	j, err := deployment.LoadUpdateJournal(p.home)
+	if err != nil || j.Phase != "restore" || !strings.Contains(j.Problem, "launchd refused") || !j.BlocksWork() {
+		t.Fatalf("%+v %v", j, err)
+	}
+	if _, err := os.Stat(filepath.Join(p.home, "state", "install-maintenance.json")); err != nil {
+		t.Fatal("a failed restore released maintenance")
+	}
+}
+
+func TestFailedUpdateReportsRestoreWhenOnlyCleanupFails(t *testing.T) {
+	p, _ := failedUpdateFixture(t, "checkpoint")
+	// The cleanup syncs the update directory, so its absence fails only the cleanup.
+	if err := os.RemoveAll(deployment.UpdateDirectory(p.home, p.update.ID)); err != nil {
+		t.Fatal(err)
+	}
+	var out, diagnostic bytes.Buffer
+	code := p.restoreFailedUpdate(errors.New("A host checkpoint copy failed its checksum."), &out, &diagnostic)
+	message := diagnostic.String()
+	if code == 0 || !strings.Contains(message, "so Culler restored") || !strings.Contains(message, "finish the cleanup") || strings.Contains(message, "restore failed") {
+		t.Fatalf("%d %s", code, message)
+	}
+	j, err := deployment.LoadUpdateJournal(p.home)
+	if err != nil || j.Phase != "restored" || j.BlocksWork() {
+		t.Fatalf("%+v %v", j, err)
+	}
+}
+
+func TestFailedUpdateInterruptedDuringRestoreReportsTheStop(t *testing.T) {
+	p, _ := failedUpdateFixture(t, "replace")
+	ctx, cancel := context.WithCancel(context.Background())
+	p.context = ctx
+	p.restore = func(string, map[string]bool) error {
+		cancel()
+		return context.Canceled
+	}
+	var out, diagnostic bytes.Buffer
+	code := p.restoreFailedUpdate(errors.New("The update could not complete container."), &out, &diagnostic)
+	message := diagnostic.String()
+	if code == 0 || !strings.Contains(message, "The update remains stopped. Run culler update to retry or restore it.") || strings.Contains(message, "context canceled") {
+		t.Fatalf("%d %s", code, message)
+	}
+	j, err := deployment.LoadUpdateJournal(p.home)
+	if err != nil || j.Phase != "restore" || !j.BlocksWork() {
+		t.Fatalf("%+v %v", j, err)
+	}
+}
+
+func TestFailedUpdateKeepsCommittedOrInterruptedState(t *testing.T) {
+	for _, tc := range []struct{ name, phase string }{{"committed", "committed"}, {"interrupted", "replace"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, steps := failedUpdateFixture(t, tc.phase)
+			if tc.name == "interrupted" {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				p.context = ctx
+			}
+			var out, diagnostic bytes.Buffer
+			if code := p.restoreFailedUpdate(errors.New("cause"), &out, &diagnostic); code == 0 {
+				t.Fatal("failure reported success")
+			}
+			if len(*steps) != 0 {
+				t.Fatalf("restore ran: %v", *steps)
+			}
+			j, err := deployment.LoadUpdateJournal(p.home)
+			if err != nil || j.Phase != tc.phase {
+				t.Fatalf("%+v %v", j, err)
+			}
+		})
+	}
+}
+
 func TestUpdateStopFailurePreservesIntentAndPreviousSoftware(t *testing.T) {
 	p := updateTransactionFixture(t, "replace")
 	original := publishedUpdateStopControl
