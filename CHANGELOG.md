@@ -4,6 +4,31 @@ This file holds one section for each Culler version, from the newest version to 
 The release workflow copies the section of a new version into the description of its GitHub release.
 The [installation guide](INSTALL.md#versions) gives the version rules.
 
+## 0.1.2
+
+### Changes
+
+- **Setup with Docker Desktop file sharing.** Setup stopped with the message `host attachment canary object has the wrong type, mode, or size` when Docker Desktop file sharing kept the owner write permission on a file from an agent container. Setup now accepts that file.
+- **Restore after a failed update.** When `culler update` fails before commit, Culler restores the previous release with the saved data from before the update, then reports the cause. If that restore fails, work stays stopped, and `culler update` retries the update or restores the previous release.
+- **Update start.** `culler update` does not start while the services or the command run a release other than the last verified release, because a failed update can restore only that release. Culler stays unchanged.
+- **Update checkpoint.** An update stopped at its checkpoint when a Project tool home held symbolic links. The checkpoint now accepts its copy of those links.
+
+### Known limits
+
+- Culler is in early access. A 0.x minor version can change the public interface.
+- Culler supports one operator on one Mac with Apple silicon, and it requires Docker Desktop.
+- Agent containers have open internet access. They can reach services on the loopback address of your Mac. Culler's own services require a token or a secret path.
+
+### Database compatibility
+
+The database schema is the same as in 0.1.1.
+An update from 0.1.0 or 0.1.1 keeps the database.
+
+### Update effects
+
+- `culler update` stops Culler and interrupts active runs. Interrupted work can require a retry.
+- The update keeps the configuration, the credentials, the database, and the Project repositories and worktrees.
+
 ## 0.1.1
 
 ### Changes
