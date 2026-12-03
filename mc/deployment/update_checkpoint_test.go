@@ -7,9 +7,12 @@ import (
 	"mc/distribution"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func updateTestRecord() distribution.Record {
@@ -217,6 +220,55 @@ func TestUpdateCandidateRetainsVerifiedExecutableAndRefusesTampering(t *testing.
 		t.Fatal("corrupted executable accepted")
 	}
 }
+func TestUpdateCheckpointCopiesLinksUnderTheInstallerUmask(t *testing.T) {
+	home, j := updateTestJournal(t)
+	ctx := context.Background()
+	link := filepath.Join(home, "state", "projects", "project-a", "home", ".bun", "cache-entry")
+	if err := os.MkdirAll(filepath.Dir(link), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// Agent containers leave links with mode 0755 in a Project tool home.
+	previous := unix.Umask(0o022)
+	defer unix.Umask(previous)
+	if err := os.Symlink("/home/agent/.bun/cache-entry@1", link); err != nil {
+		t.Fatal(err)
+	}
+	// The installer runs the update under umask 077.
+	unix.Umask(0o077)
+	if err := CreateUpdateCheckpoint(ctx, home, j, nil); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "darwin" {
+		var backup string
+		for _, p := range j.Checkpoint.Paths {
+			if p.Path == filepath.Join(home, "state") {
+				backup = filepath.Join(p.Backup, "projects", "project-a", "home", ".bun", "cache-entry")
+			}
+		}
+		source, err := os.Lstat(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		copied, err := os.Lstat(backup)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if source.Mode() == copied.Mode() {
+			t.Fatalf("fixture did not reproduce different link modes: %v", source.Mode())
+		}
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := RestoreUpdateCheckpoint(ctx, home, j, nil); err != nil {
+		t.Fatal(err)
+	}
+	target, err := os.Readlink(link)
+	if err != nil || target != "/home/agent/.bun/cache-entry@1" {
+		t.Fatalf("link did not restore: %q %v", target, err)
+	}
+}
+
 func TestUpdateCheckpointRefusesLinkedParent(t *testing.T) {
 	home, j := updateTestJournal(t)
 	outside := t.TempDir()
