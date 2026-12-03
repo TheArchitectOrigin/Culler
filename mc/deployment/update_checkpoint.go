@@ -725,9 +725,14 @@ func updateTreeDigest(root string) (string, int64, error) {
 		if err != nil {
 			return err
 		}
-		meta, _ := json.Marshal([]any{rel, uint32(info.Mode())})
+		mode := info.Mode()
+		if mode&os.ModeSymlink != 0 {
+			// A new link takes its permission bits from the umask, and no access check reads them.
+			mode = os.ModeSymlink
+		}
+		meta, _ := json.Marshal([]any{rel, uint32(mode)})
 		hash.Write(meta)
-		if info.Mode()&os.ModeSymlink != 0 {
+		if mode&os.ModeSymlink != 0 {
 			link, err := os.Readlink(path)
 			if err != nil {
 				return err
